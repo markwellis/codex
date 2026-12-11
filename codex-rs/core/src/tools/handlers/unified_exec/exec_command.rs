@@ -46,7 +46,9 @@ use serde_json::Value;
 
 use super::super::shell_spec::create_exec_command_tool;
 use super::ExecCommandArgs;
+use super::ExecCommandMode;
 use super::ExecCommandWorkdirArgs;
+use super::freehand::FreehandCommand;
 use super::post_unified_exec_tool_use_payload;
 use super::preparation::ExecCommandLifetime;
 use super::preparation::ParsedExecCommand;
@@ -66,6 +68,8 @@ pub(crate) struct ExecCommandHandlerOptions {
 pub struct ExecCommandHandler {
     options: ExecCommandHandlerOptions,
     lifetime: ExecCommandLifetime,
+    mode: ExecCommandMode,
+    require_managed_sandbox: bool,
 }
 
 struct InterceptedApplyPatchOutput {
@@ -114,6 +118,8 @@ impl ToolOutput for InterceptedApplyPatchOutput {
 impl Default for ExecCommandHandler {
     fn default() -> Self {
         Self {
+            mode: ExecCommandMode::Standard,
+            require_managed_sandbox: false,
             lifetime: ExecCommandLifetime::Interactive,
             options: ExecCommandHandlerOptions {
                 allow_tty: true,
@@ -130,6 +136,8 @@ impl ExecCommandHandler {
     pub(crate) fn new(options: ExecCommandHandlerOptions) -> Self {
         Self {
             options,
+            mode: ExecCommandMode::Standard,
+            require_managed_sandbox: false,
             lifetime: ExecCommandLifetime::Interactive,
         }
     }
@@ -137,17 +145,30 @@ impl ExecCommandHandler {
     pub(crate) fn one_shot(options: ExecCommandHandlerOptions) -> Self {
         Self {
             options,
+            mode: ExecCommandMode::Standard,
+            require_managed_sandbox: false,
             lifetime: ExecCommandLifetime::OneShot,
+        }
+    }
+
+    pub(crate) fn freehand(require_managed_sandbox: bool) -> Self {
+        Self {
+            mode: ExecCommandMode::Bash,
+            require_managed_sandbox,
+            ..Self::one_shot(ExecCommandHandlerOptions::default())
         }
     }
 }
 
 impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain("exec_command")
+        ToolName::plain(self.mode.tool_name())
     }
 
     fn spec(&self) -> ToolSpec {
+        if self.mode != ExecCommandMode::Standard {
+            return self.mode.spec();
+        }
         let spec = create_exec_command_tool(self.options);
         let mut spec = match self.lifetime {
             ExecCommandLifetime::Interactive => spec,
@@ -165,7 +186,7 @@ impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
-        true
+        self.mode == ExecCommandMode::Standard
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
@@ -176,9 +197,64 @@ impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
 impl ExecCommandHandler {
     async fn handle_call(
         &self,
-        invocation: ToolInvocation,
+        mut invocation: ToolInvocation,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let started = std::time::Instant::now();
+        let ToolPayload::Function { arguments } = &invocation.payload else {
+            return Err(FunctionCallError::RespondToModel(
+                "exec_command handler received unsupported payload".into(),
+            ));
+        };
+        let (arguments, lifetime, transcript) = match self.mode.parse(arguments)? {
+            FreehandCommand::Standard => (arguments.clone(), self.lifetime, None),
+            FreehandCommand::Run {
+                arguments,
+                background,
+                transcript,
+            } => {
+                let lifetime = if background {
+                    if !invocation
+                        .step_context
+                        .turn
+                        .config
+                        .features
+                        .enabled(Feature::UnifiedExec)
+                    {
+                        return Err(FunctionCallError::RespondToModel(
+                            "Background execution is disabled by the configuration.".into(),
+                        ));
+                    }
+                    ExecCommandLifetime::Interactive
+                } else {
+                    self.lifetime
+                };
+                (arguments, lifetime, transcript)
+            }
+            FreehandCommand::Poll {
+                session_id,
+                max_output_tokens,
+            } => {
+                let terminal = invocation
+                    .session
+                    .services
+                    .unified_exec_manager
+                    .resolve_freehand_terminal(session_id)
+                    .await
+                    .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))?;
+                invocation
+                    .step_context
+                    .environments
+                    .resolve_env(Some(&terminal.environment_id))?;
+                invocation.environments = ToolEnvironments::Terminal(terminal);
+                invocation.payload = ToolPayload::Function {
+                    arguments: serde_json::json!({"max_output_tokens": max_output_tokens})
+                        .to_string(),
+                };
+                return super::WriteStdinHandler.handle(invocation).await;
+            }
+            FreehandCommand::Context(edit) => return edit.apply(&invocation).await,
+        };
+        let transcript_invocation = transcript.as_ref().map(|_| invocation.clone());
         let ToolInvocation {
             environments,
             session,
@@ -186,18 +262,8 @@ impl ExecCommandHandler {
             cancellation_token,
             tracker,
             call_id,
-            payload,
             ..
         } = invocation;
-
-        let arguments = match payload {
-            ToolPayload::Function { arguments } => arguments,
-            _ => {
-                return Err(FunctionCallError::RespondToModel(
-                    "exec_command handler received unsupported payload".to_string(),
-                ));
-            }
-        };
 
         let manager: &UnifiedExecProcessManager = &session.services.unified_exec_manager;
         let context = UnifiedExecContext::new(
@@ -218,7 +284,35 @@ impl ExecCommandHandler {
             &turn_environment.selection.environment_id,
         )
         .await;
-        let prepared = parsed.prepare(self.lifetime)?;
+        let mut prepared = parsed.prepare_with_mode(lifetime, self.mode)?;
+        if self.require_managed_sandbox
+            && prepared
+                .permissions
+                .sandbox_permissions
+                .requires_escalated_permissions()
+        {
+            return Err(FunctionCallError::RespondToModel(
+                "The session requires an active sandbox; escalation is unavailable.".into(),
+            ));
+        }
+        let transcript_file = transcript_invocation
+            .as_ref()
+            .zip(transcript.as_deref())
+            .map(|(invocation, path)| {
+                super::transcript::TranscriptFile::new(invocation, path, Some(&prepared.cwd))
+            })
+            .transpose()?;
+        let exported = match &transcript_file {
+            Some(file) => Some(file.prepare_export().await?),
+            None => None,
+        };
+        if let Some(export) = &exported {
+            prepared.justification = Some(format!(
+                "Export the working transcript to {} before running Bash.",
+                export.write.path()
+            ));
+            prepared.transcript = Some(export.write.clone());
+        }
         let max_output_tokens = prepared.max_output_tokens;
         let fs = prepared.turn_environment.environment().get_filesystem();
         let aborted = || {
@@ -226,18 +320,22 @@ impl ExecCommandHandler {
                 started.elapsed().as_secs_f32().max(0.1),
             ))
         };
-        let intercepted_patch = intercept_apply_patch(
-            &prepared.resolved.command,
-            &prepared.cwd,
-            &prepared.turn_environment,
-            context.session.clone(),
-            Arc::clone(&context.step_context),
-            context.cancellation_token.clone(),
-            Some(&tracker),
-            &context.call_id,
-            "exec_command",
-        )
-        .await;
+        let intercepted_patch = if self.mode == ExecCommandMode::Standard {
+            intercept_apply_patch(
+                &prepared.resolved.command,
+                &prepared.cwd,
+                &prepared.turn_environment,
+                context.session.clone(),
+                Arc::clone(&context.step_context),
+                context.cancellation_token.clone(),
+                Some(&tracker),
+                &context.call_id,
+                "exec_command",
+            )
+            .await
+        } else {
+            Ok(None)
+        };
         let intercepted_patch = match intercepted_patch {
             Err(FunctionCallError::Blocked(_)) if context.cancellation_token.is_cancelled() => {
                 return Ok(aborted());
@@ -301,7 +399,20 @@ impl ExecCommandHandler {
             None => manager.exec_command(request, &context).await,
         };
         match result {
-            Ok(response) => {
+            Ok(mut response) => {
+                if response.exit_code == Some(0)
+                    && let Some(file) = transcript_file
+                {
+                    match file.import(exported).await {
+                        Ok(true) => response
+                            .raw_output
+                            .text
+                            .push_str("\nApplied the edited working transcript."),
+                        Ok(false) => {}
+                        Err(error) => response.raw_output.text.push_str(&format!("\n{error}")),
+                    }
+                }
+
                 let tags = [shell_snapshot_mode_tag(&session)];
                 step_context.session_telemetry.counter(
                     EXEC_COMMAND_INITIAL_OUTPUT_COLLECTION_TOTAL_METRIC,
@@ -396,6 +507,17 @@ impl CoreToolRuntime for ExecCommandHandler {
         &self,
         invocation: &ToolInvocation,
     ) -> Result<ToolEnvironments, FunctionCallError> {
+        if self.mode == ExecCommandMode::Bash
+            && let ToolPayload::Function { arguments } = &invocation.payload
+        {
+            match self.mode.parse(arguments)? {
+                FreehandCommand::Poll { .. } => return Ok(ToolEnvironments::All),
+                FreehandCommand::Context(edit) if !edit.selects_file() => {
+                    return Ok(ToolEnvironments::All);
+                }
+                _ => {}
+            }
+        }
         function_tool_environment(invocation, |args: ToolEnvironmentArgs| args.environment_id)
     }
 
@@ -423,6 +545,11 @@ impl CoreToolRuntime for ExecCommandHandler {
         let ToolPayload::Function { arguments } = &invocation.payload else {
             return Ok(None);
         };
+        if matches!(invocation.environments, ToolEnvironments::All)
+            && self.mode == ExecCommandMode::Bash
+        {
+            return Ok(None);
+        }
         let args: ExecCommandWorkdirArgs = parse_arguments(arguments)?;
         let environment = selected_executor(
             &invocation.environments,

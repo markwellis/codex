@@ -1016,3 +1016,33 @@ async fn drain_to_completed(
 #[cfg(test)]
 #[path = "compact_tests.rs"]
 mod tests;
+
+pub(crate) async fn install_local_checkpoint(
+    sess: &Session,
+    step: &StepContext,
+    snapshot: &ContextManager,
+    items: Vec<ResponseItemEnvelope>,
+) -> bool {
+    let turn = &step.turn;
+    let item = TurnItem::ContextCompaction(ContextCompactionItem::new());
+    let installation = crate::session::CompactedHistoryInstallation::LocalCheckpoint {
+        snapshot,
+        turn_context: turn,
+        started_item: &item,
+    };
+    if !sess
+        .replace_compacted_history(
+            items,
+            step.to_turn_context_item(),
+            snapshot.world_state_baseline().cloned().unwrap_or_default(),
+            std::collections::BTreeSet::new(),
+            installation,
+        )
+        .await
+    {
+        return false;
+    }
+    sess.recompute_token_usage(turn).await;
+    sess.emit_turn_item_completed(turn, item).await;
+    true
+}

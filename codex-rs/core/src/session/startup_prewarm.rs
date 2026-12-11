@@ -448,7 +448,8 @@ async fn schedule_startup_prewarm_inner(
             } else {
                 (Arc::clone(&startup_turn_context), None)
             };
-            let base_instructions = instructions.await.text;
+            let base_instructions =
+                super::freehand::model_instructions(&prompt_context, instructions.await).text;
             let built_tools_started_at = Instant::now();
             let step_context = session
                 .capture_step_context(prompt_context, &startup_cancellation_token)

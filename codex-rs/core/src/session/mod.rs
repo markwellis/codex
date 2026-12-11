@@ -266,6 +266,7 @@ mod daemon_recovery;
 mod environment;
 mod environment_attach;
 mod executor_discovery;
+mod freehand;
 pub(crate) use executor_discovery::ExecutorDiscovery;
 pub(crate) use executor_discovery::SkipExecutorCapabilityDiscovery;
 mod extension_interruption;
@@ -535,8 +536,8 @@ pub(crate) struct CompactionPrefix {
 }
 
 pub(crate) enum CompactedHistoryInstallation<'a> {
-    /// Install a local audio-only checkpoint if this exact history is still current.
-    AudioBudget {
+    /// Install a local checkpoint if this exact history is still current.
+    LocalCheckpoint {
         snapshot: &'a ContextManager,
         turn_context: &'a TurnContext,
         started_item: &'a TurnItem,
@@ -5261,8 +5262,8 @@ impl Session {
             CompactedHistoryInstallation::Prefix(prefix) => {
                 (Some(&prefix.model_info.comp_hash), None)
             }
-            // Audio compaction retains existing encrypted summaries and their producer hashes.
-            CompactedHistoryInstallation::AudioBudget { .. } => (None, None),
+            // A local edit retains existing encrypted summaries and their producer hashes.
+            CompactedHistoryInstallation::LocalCheckpoint { .. } => (None, None),
         };
         if let Some(compaction_model_hash) = compaction_model_hash
             && let Some(checkpoint) = items.iter_mut().rev().find(|envelope| {
@@ -5289,12 +5290,12 @@ impl Session {
             let complete_replacement =
                 matches!(&installation, CompactedHistoryInstallation::Complete(..));
             let replacement = match installation {
-                CompactedHistoryInstallation::AudioBudget {
+                CompactedHistoryInstallation::LocalCheckpoint {
                     snapshot,
                     turn_context,
                     started_item,
                 } => {
-                    if !state.history.same_audio_input(snapshot) {
+                    if !state.history.same_checkpoint_input(snapshot) {
                         return false;
                     }
                     let (window_number, window_ids) = state.advance_auto_compact_window();

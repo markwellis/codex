@@ -55,6 +55,7 @@ pub(super) async fn with_launch_failure_events(
         return result;
     }
     let emitter = ToolEmitter::unified_exec(
+        ctx.step_context.turn.as_ref(),
         &req.resolved.command,
         req.cwd.clone(),
         ExecCommandSource::UnifiedExecStartup,

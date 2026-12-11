@@ -202,6 +202,19 @@ pub(crate) fn build_tool_router(
     let mut registry = ToolRegistry::with_tool_policy(Arc::clone(&tool_policy));
     add_core_tool_sources(&context, &mut registry);
 
+    if turn_context.freehand_enabled() {
+        let specs = registry.entries().map(|tool| tool.runtime.spec()).collect();
+        return Ok(ToolRouter::from_parts(
+            registry,
+            specs,
+            ToolMode::Direct,
+            BTreeMap::new(),
+            None,
+            None,
+            &[],
+        ));
+    }
+
     let registered_mcp_tools = session.services.mcp_handler_cache.append_mcp_tools(
         mcp,
         &turn_context.config,
@@ -1389,6 +1402,20 @@ fn add_core_tool_sources(context: &CoreToolPlanContext<'_>, registry: &mut ToolR
         return;
     }
 
+    if context.turn_context.freehand_enabled() {
+        if tool_environment_mode(context.environments).has_environment()
+            && config.features.enabled(Feature::ShellTool)
+            && !matches!(context.model_info.shell_type, ConfigShellToolType::Disabled)
+            && (!context.tool_policy.require_unified_exec
+                || config.features.enabled(Feature::UnifiedExec))
+            && context.tool_policy.allows(&ToolName::plain("bash"))
+        {
+            registry.add(ExecCommandHandler::freehand(
+                context.tool_policy.require_managed_sandbox,
+            ));
+        }
+        return;
+    }
     add_shell_tools(context, registry);
     add_mcp_resource_tools(context, registry);
     add_core_utility_tools(context, registry, id_only_context);

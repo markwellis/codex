@@ -31,6 +31,7 @@ pub(crate) async fn context_window_token_status(
         sess,
         turn_context.config.as_ref(),
         turn_context.model_info().as_ref(),
+        turn_context.freehand_enabled(),
     )
     .await
 }
@@ -42,7 +43,7 @@ pub(crate) async fn context_window_token_status_for_model(
     model_info: &ModelInfo,
 ) -> ContextWindowTokenStatus {
     let Some(actor_turn) = actor_turn else {
-        return context_window_token_status_with_config(sess, config, model_info).await;
+        return context_window_token_status_with_config(sess, config, model_info, false).await;
     };
     let mut config = config.clone();
     config.token_budget = super::token_budget::resolve_token_budget(
@@ -50,13 +51,20 @@ pub(crate) async fn context_window_token_status_for_model(
         actor_turn.use_model_token_budget_defaults,
         model_info,
     );
-    context_window_token_status_with_config(sess, &config, model_info).await
+    context_window_token_status_with_config(
+        sess,
+        &config,
+        model_info,
+        actor_turn.freehand_enabled(),
+    )
+    .await
 }
 
 async fn context_window_token_status_with_config(
     sess: &Session,
     config: &Config,
     model_info: &ModelInfo,
+    freehand: bool,
 ) -> ContextWindowTokenStatus {
     let active_context_tokens = sess.get_total_token_usage().await;
 
@@ -87,6 +95,12 @@ async fn context_window_token_status_with_config(
     let full_context_window_limit = model_info.resolved_context_window().map(|context_window| {
         context_window.saturating_mul(model_info.effective_context_window_percent) / 100
     });
+
+    let auto_compact_scope_limit = if freehand {
+        config.model_auto_compact_token_limit
+    } else {
+        auto_compact_scope_limit
+    };
 
     // Report remaining tokens against the base (unbuffered) window, capped by the full context.
     let base_window_tokens_remaining = [

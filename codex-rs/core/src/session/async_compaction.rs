@@ -45,6 +45,7 @@ pub(super) fn enabled(sess: &Session, turn_context: &TurnContext) -> bool {
         && sess.allows_auto_compaction()
         && !(features.enabled(Feature::AsyncCompactionRootOnly)
             && turn_context.session_source.is_non_root_agent())
+        && !turn_context.freehand_enabled()
         && !features.enabled(Feature::TokenBudget)
         && matches!(
             turn_context.provider.capabilities().remote_compaction,

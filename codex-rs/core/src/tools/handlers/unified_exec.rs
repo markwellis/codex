@@ -20,7 +20,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 mod exec_command;
+mod freehand;
 pub(crate) mod preparation;
+pub(crate) use freehand::ExecCommandMode;
+mod transcript;
+pub(crate) use transcript::TranscriptWrite;
 mod write_stdin;
 
 pub use exec_command::ExecCommandHandler;

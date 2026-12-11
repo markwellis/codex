@@ -141,6 +141,9 @@ impl Session {
             "building step world state"
         );
         let render_current_instructions = || {
+            if turn_context.freehand_enabled() {
+                return super::freehand::INSTRUCTIONS.to_string();
+            }
             let instructions = render_model_instructions(model_info);
             if !turn_context.config.update_plan_enabled
                 && turn_context.config.model_catalog.is_none()
@@ -226,9 +229,13 @@ impl Session {
             let mut sessions =
                 crate::unified_exec::command_sessions_state(&self.services.unified_exec_manager)
                     .await;
-            sessions.polling_unavailable = !step_context
-                .tool_router
-                .exposes_tool(&ToolName::plain("write_stdin"));
+            sessions.polling_unavailable = !step_context.tool_router.exposes_tool(
+                &ToolName::plain(if turn_context.freehand_enabled() {
+                    "bash"
+                } else {
+                    "write_stdin"
+                }),
+            );
             sessions
         } else {
             // Clear any handles already shown before the feature was disabled.

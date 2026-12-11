@@ -99,6 +99,9 @@ impl StepContext {
 
     /// Feature that selects the tool layout of new windows on this route.
     pub(crate) fn incremental_tools_feature(&self) -> Option<Feature> {
+        if self.turn.freehand_enabled() && !self.settings.model_info.use_responses_lite {
+            return None;
+        }
         if self.settings.model_info.use_responses_lite {
             Some(Feature::IncrementalTools)
         } else {

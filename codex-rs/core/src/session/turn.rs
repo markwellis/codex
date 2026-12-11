@@ -127,6 +127,7 @@ use codex_protocol::protocol::ReasoningContentDeltaEvent;
 use codex_protocol::protocol::ReasoningRawContentDeltaEvent;
 use codex_protocol::protocol::SafetyBufferingEvent;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::WarningEvent;
 use codex_protocol::user_input::UserInput;
 use codex_skills::ToolMentionKind;
@@ -254,9 +255,11 @@ pub(crate) async fn run_turn(
             Ok(_) => Err(unsupported_uploaded_audio_error()),
         };
     }
+    let turn_started_at = Instant::now();
+    let freehand = turn_context.freehand_enabled();
     let auto_compaction_enabled = sess.allows_auto_compaction();
-    let auto_summarization_enabled =
-        auto_compaction_enabled && !turn_context.config.features.enabled(Feature::TokenBudget);
+    let auto_summarization_enabled = auto_compaction_enabled
+        && (freehand || !turn_context.config.features.enabled(Feature::TokenBudget));
     if crate::guardian::is_basic_session_source(&turn_context.session_source) {
         crate::guardian::check_pending_guardian_input(&sess, &turn_context).await?;
     }
@@ -671,6 +674,7 @@ pub(crate) async fn run_turn(
                 &mut client_session,
                 sampling_request_input,
                 &mut unfinished_plan_id,
+                turn_started_at,
                 cancellation_token.child_token(),
             )
             .await?
@@ -806,7 +810,7 @@ pub(crate) async fn run_turn(
                     || (auto_compaction_enabled
                         && needs_follow_up
                         && (token_limit_reached || candidate.is_some()));
-                if auto_compaction_enabled {
+                if auto_compaction_enabled && !freehand {
                     let allow_auto_compact_fallback = !should_roll_over && !token_limit_reached;
                     super::token_budget::maybe_record(
                         sess.as_ref(),
@@ -938,6 +942,7 @@ pub(crate) async fn run_turn(
                     // policy. Keep summarizing compaction in this task to serialize history updates.
                     let config = &turn_context.config;
                     if auto_summarization_enabled
+                        && (!freehand || config.model_auto_compact_token_limit.is_some())
                         && config.model_post_turn_compact_threshold_percent > 0
                         && !sess.input_queue.has_pending_input(&sess.active_turn).await
                         && !cancellation_token.is_cancelled()
@@ -996,20 +1001,23 @@ pub(crate) async fn run_turn(
                 if auto_summarization_enabled
                     && matches!(err.details(), CodexErrorDetails::ContextWindowExceeded)
                     && !guardian_budget_compacted
-                    && sess
-                        .services
-                        .thread_extension_data
-                        .get::<crate::guardian::ExhaustedReviewBudget>()
-                        .is_some() =>
+                    && (freehand
+                        || sess
+                            .services
+                            .thread_extension_data
+                            .get::<crate::guardian::ExhaustedReviewBudget>()
+                            .is_some()) =>
             {
                 // Tool continuations can also cross the complete-request limit.
                 // Only summarizing compaction preserves the action and evidence;
                 // token-budget resets must fail closed and retire the reviewer.
                 // Retry once per model step, so ineffective compaction cannot loop.
                 guardian_budget_compacted = true;
-                sess.services
-                    .thread_extension_data
-                    .insert(crate::guardian::ExhaustedReviewBudget::Compacting);
+                if !freehand {
+                    sess.services
+                        .thread_extension_data
+                        .insert(crate::guardian::ExhaustedReviewBudget::Compacting);
+                }
                 run_auto_compact(
                     &sess,
                     Arc::clone(&step_context),
@@ -1894,10 +1902,12 @@ async fn maybe_run_previous_model_inline_compact(
         let previous_model_limit_reached =
             match turn_context.config.model_auto_compact_token_limit_scope {
                 AutoCompactTokenLimitScope::Total => {
-                    let new_auto_compact_limit = turn_context
-                        .model_info()
-                        .auto_compact_token_limit()
-                        .unwrap_or(i64::MAX);
+                    let new_auto_compact_limit = if turn_context.freehand_enabled() {
+                        turn_context.config.model_auto_compact_token_limit
+                    } else {
+                        turn_context.model_info().auto_compact_token_limit()
+                    }
+                    .unwrap_or(i64::MAX);
                     active_context_tokens > new_auto_compact_limit
                         || active_context_tokens >= new_context_window
                 }
@@ -1972,7 +1982,9 @@ async fn run_auto_compact(
         conversation.id = %sess.thread_id,
         turn.id = %turn_context.sub_id,
     );
-    if turn_context.config.features.enabled(Feature::TokenBudget) {
+    if !turn_context.freehand_enabled()
+        && turn_context.config.features.enabled(Feature::TokenBudget)
+    {
         // This reset has no provider send. Recheck after preparing its world state.
         if !sess.inline_compaction_allowed(turn_context)? {
             return Ok(false);
@@ -2128,7 +2140,7 @@ pub(crate) fn build_prompt(
         } else {
             step_context.tool_router.model_visible_specs()
         },
-        parallel_tool_calls: true,
+        parallel_tool_calls: !turn_context.freehand_enabled(),
         base_instructions: if incremental_tools {
             BaseInstructions {
                 text: String::new(),
@@ -2180,6 +2192,7 @@ async fn run_sampling_request(
     client_session: &mut ModelClientSession,
     input: SamplingInput,
     unfinished_plan_id: &mut Option<String>,
+    turn_started_at: Instant,
     cancellation_token: CancellationToken,
 ) -> CodexResult<Option<(SamplingRequestResult, Vec<String>)>> {
     let turn_context = Arc::clone(&step_context.turn);
@@ -2191,7 +2204,10 @@ async fn run_sampling_request(
     } else {
         None
     };
-    let base_instructions = sess.get_prompt_base_instructions().await;
+    let base_instructions = super::freehand::model_instructions(
+        &turn_context,
+        sess.get_prompt_base_instructions().await,
+    );
 
     let mut tool_runtime = ToolCallRuntime::new(
         Arc::clone(&sess),
@@ -2348,6 +2364,7 @@ async fn run_sampling_request(
             pending_audio,
             input_item_count,
             unfinished_plan_id,
+            turn_started_at,
             cancellation_token.child_token(),
             &mut draining_for_mailbox,
             &tool_cancellation,
@@ -3234,17 +3251,29 @@ async fn drain_in_flight(
     sess: Arc<Session>,
     step_context: &StepContext,
     tool_cancellation: &CancellationToken,
+    turn_started_at: Instant,
+    last_usage: Option<&TokenUsage>,
 ) {
     let turn_context = &step_context.turn;
     while let Some(res) = in_flight.next().await {
         match res {
-            Ok(envelope) => {
+            Ok(mut envelope) => {
                 mark_thread_memory_mode_polluted_if_external_context(
                     sess.as_ref(),
                     turn_context.as_ref(),
                     &envelope.item,
                 )
                 .await;
+                if turn_context.freehand_enabled() {
+                    super::freehand::append_usage_meter(
+                        &mut envelope.item,
+                        &sess,
+                        step_context,
+                        turn_started_at,
+                        last_usage,
+                    )
+                    .await;
+                }
                 sess.record_step_items(step_context, vec![envelope], tool_cancellation)
                     .await;
             }
@@ -3276,6 +3305,7 @@ async fn try_run_sampling_request(
     mut pending_audio: Option<codex_history::AcceptedFileAudio>,
     input_item_count: usize,
     unfinished_plan_id: &mut Option<String>,
+    turn_started_at: Instant,
     cancellation_token: CancellationToken,
     draining_for_mailbox: &mut bool,
     tool_cancellation: &CancellationToken,
@@ -3404,6 +3434,7 @@ async fn try_run_sampling_request(
         Box<dyn ToolArgumentDiffConsumer>,
     )> = None;
     let mut should_emit_token_count = false;
+    let mut freehand_usage = None;
     const MAX_ANALYTICS_TOOL_CALL_IDS_PER_RESPONSE: usize = 256;
     let mut analytics_tool_call_ids = Vec::new();
     let reasoning_effort = step_context
@@ -3971,6 +4002,9 @@ async fn try_run_sampling_request(
                     usage_metadata.as_ref(),
                 )
                 .await;
+                if turn_context.freehand_enabled() {
+                    freehand_usage.clone_from(&token_usage);
+                }
                 let mut hook_output = hook_output;
                 response_work.accept_charge(&mut hook_output);
                 let budget_result = sess
@@ -4198,6 +4232,8 @@ async fn try_run_sampling_request(
             Arc::clone(&sess),
             &step_context,
             tool_cancellation,
+            turn_started_at,
+            freehand_usage.as_ref(),
         )
         .await;
     }

@@ -797,6 +797,7 @@ impl Session {
                 environment_id,
                 command,
                 cwd,
+                sandbox_permissions,
                 additional_permissions,
                 justification,
                 proposed_execpolicy_amendment,
@@ -807,6 +808,16 @@ impl Session {
                     .clone()
                     .or_else(|| ctx.approval_reason.clone())
                     .or_else(|| justification.clone());
+                let reason = if ctx.tool_name.name == "bash"
+                    && sandbox_permissions.requires_escalated_permissions()
+                {
+                    Some(match reason {
+                        Some(reason) => format!("Runs outside the sandbox: {reason}"),
+                        None => "Runs outside the sandbox.".to_string(),
+                    })
+                } else {
+                    reason
+                };
                 let human_once = ctx.requires_human_approval();
                 let environment = ctx
                     .review_context

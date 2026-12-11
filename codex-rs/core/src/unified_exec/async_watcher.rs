@@ -339,6 +339,7 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     );
     event_ctx.sandbox_type = sandbox_type;
     let emitter = ToolEmitter::unified_exec(
+        turn_ref.as_ref(),
         &command,
         cwd,
         ExecCommandSource::UnifiedExecStartup,
@@ -399,6 +400,7 @@ pub(crate) async fn emit_failed_exec_end_for_unified_exec(
     );
     event_ctx.sandbox_type = sandbox_type;
     let emitter = ToolEmitter::unified_exec(
+        turn_ref.as_ref(),
         &command,
         cwd,
         ExecCommandSource::UnifiedExecStartup,

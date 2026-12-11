@@ -1417,3 +1417,83 @@ async fn websocket_v2_next_turn_uses_updated_service_tier() -> Result<()> {
     server.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freehand_keeps_websocket_continuation_with_cache_usage_in_bash_results() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    core_test_support::skip_if_host_windows!(Ok(()));
+
+    let mut first_call = ev_function_call("bash-1", "bash", r#"{"cmd":"printf first"}"#);
+    first_call["item"]["id"] = json!("fc_bash_1");
+    let mut second_call = ev_function_call("bash-2", "bash", r#"{"cmd":"printf second"}"#);
+    second_call["item"]["id"] = json!("fc_bash_2");
+    let mut first_completion = ev_completed("resp-1");
+    first_completion["response"]["usage"]["input_tokens"] = json!(2048);
+    first_completion["response"]["usage"]["total_tokens"] = json!(2048);
+    first_completion["response"]["usage"]["input_tokens_details"] =
+        json!({"cached_tokens": 0, "cache_write_tokens": 1024});
+    let mut second_completion = ev_completed("resp-2");
+    second_completion["response"]["usage"]["input_tokens"] = json!(2560);
+    second_completion["response"]["usage"]["total_tokens"] = json!(2560);
+    second_completion["response"]["usage"]["input_tokens_details"] =
+        json!({"cached_tokens": 1024, "cache_write_tokens": 512});
+    let server = start_websocket_server(vec![vec![
+        vec![ev_response_created("warm-1"), ev_completed("warm-1")],
+        vec![ev_response_created("resp-1"), first_call, first_completion],
+        vec![
+            ev_response_created("resp-2"),
+            second_call,
+            second_completion,
+        ],
+        vec![
+            ev_response_created("resp-3"),
+            ev_assistant_message("msg_1", "done"),
+            ev_completed("resp-3"),
+        ],
+    ]])
+    .await;
+
+    let mut builder = test_codex().with_model("gpt-5.4").with_config(|config| {
+        let _ = config.features.enable(Feature::Freehand);
+        let _ = config.features.enable(Feature::ResponsesWebsocketsV2);
+    });
+    let test = builder.build_with_websocket_server(&server).await?;
+    test.submit_turn_with_permission_profile(
+        "Run both shell commands",
+        codex_protocol::models::PermissionProfile::read_only(),
+    )
+    .await?;
+
+    let connection = server.single_connection();
+    assert_eq!(connection.len(), 4);
+    for (index, previous_id, call_id, command_output, cache_usage) in [
+        (
+            2,
+            "resp-1",
+            "bash-1",
+            "first",
+            "0 / 2048 input tokens cached, 1024 written",
+        ),
+        (
+            3,
+            "resp-2",
+            "bash-2",
+            "second",
+            "1024 / 2560 input tokens cached, 512 written",
+        ),
+    ] {
+        let request = connection[index].body_json();
+        assert_eq!(request["previous_response_id"], previous_id);
+        let input = request["input"].as_array().context("missing input array")?;
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["type"], "function_call_output");
+        assert_eq!(input[0]["call_id"], call_id);
+        let output = input[0]["output"]
+            .as_str()
+            .context("missing shell output")?;
+        assert!(output.contains(command_output), "{output}");
+        assert!(output.contains(cache_usage), "{output}");
+    }
+    server.shutdown().await;
+    Ok(())
+}

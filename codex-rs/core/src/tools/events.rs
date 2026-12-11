@@ -230,13 +230,18 @@ impl ToolEmitter {
     }
 
     pub fn unified_exec(
+        turn: &TurnContext,
         command: &[String],
         cwd: PathUri,
         source: ExecCommandSource,
         process_id: Option<String>,
         plugin_attribution: Option<PluginCommandAttribution>,
     ) -> Self {
-        let parsed_cmd = parse_command(command);
+        let parsed_cmd = if turn.freehand_enabled() {
+            Vec::new()
+        } else {
+            parse_command(command)
+        };
         Self::UnifiedExec {
             command: command.to_vec(),
             cwd,

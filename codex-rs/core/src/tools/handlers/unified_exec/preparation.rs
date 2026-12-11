@@ -2,6 +2,7 @@
 //! The live handler emits its skill event between parsing and preparation.
 
 use super::ExecCommandArgs;
+use super::ExecCommandMode;
 use super::ExecCommandWorkdirArgs;
 use super::ResolvedCommand;
 use super::get_command;
@@ -51,6 +52,8 @@ pub(crate) enum ExecCommandLifetime {
 pub(crate) struct PreparedExecCommand {
     pub(crate) turn_environment: TurnEnvironment,
     pub(crate) resolved: ResolvedCommand,
+    pub(crate) mode: ExecCommandMode,
+    pub(crate) transcript: Option<super::TranscriptWrite>,
     pub(crate) hook_command: String,
     pub(crate) cwd: PathUri,
     pub(crate) permissions: EffectiveAdditionalPermissions,
@@ -70,7 +73,11 @@ impl PreparedExecCommand {
     ) -> ExecApprovalRequirement {
         let environment = &self.turn_environment;
         let session_shell = session.user_shell();
-        let configured_shell = environment.shell.as_ref().unwrap_or(session_shell.as_ref());
+        let configured_shell = if self.mode == ExecCommandMode::Bash {
+            &self.resolved.shell.shell
+        } else {
+            environment.shell.as_ref().unwrap_or(session_shell.as_ref())
+        };
         // Legacy executors omit the platform. Unknown reported platforms use the
         // more conservative Windows rules rather than silently weakening checks.
         let command_platform = match environment.executor_platform_os.as_deref() {
@@ -106,6 +113,36 @@ impl PreparedExecCommand {
                 command_platform,
             )
             .await;
+
+        if self.mode == ExecCommandMode::Bash {
+            return match (
+                sandbox_permissions.requires_escalated_permissions(),
+                requirement,
+            ) {
+                (false, ExecApprovalRequirement::Skip { .. }) => ExecApprovalRequirement::Skip {
+                    bypass_sandbox: false,
+                    proposed_execpolicy_amendment: None,
+                },
+                (false, ExecApprovalRequirement::NeedsApproval { reason, .. }) => {
+                    ExecApprovalRequirement::NeedsApproval {
+                        reason,
+                        proposed_execpolicy_amendment: None,
+                    }
+                }
+                // A managed profile can restrict networking without restricting the filesystem.
+                (
+                    true,
+                    ExecApprovalRequirement::Skip {
+                        bypass_sandbox: false,
+                        ..
+                    },
+                ) => ExecApprovalRequirement::NeedsApproval {
+                    reason: None,
+                    proposed_execpolicy_amendment: None,
+                },
+                (_, other) => other,
+            };
+        }
 
         // With denied reads, a saved allow rule skips review but cannot grant broader writes.
         if let ExecApprovalRequirement::Skip {
@@ -234,6 +271,14 @@ impl<'a> ParsedExecCommand<'a> {
         self,
         lifetime: ExecCommandLifetime,
     ) -> Result<PreparedExecCommand, FunctionCallError> {
+        self.prepare_with_mode(lifetime, ExecCommandMode::Standard)
+    }
+
+    pub(crate) fn prepare_with_mode(
+        self,
+        lifetime: ExecCommandLifetime,
+        mode: ExecCommandMode,
+    ) -> Result<PreparedExecCommand, FunctionCallError> {
         let Self {
             session,
             step,
@@ -252,6 +297,23 @@ impl<'a> ParsedExecCommand<'a> {
             .unwrap_or_else(|| session.user_shell());
         // TODO(anp): Resolve requested shells in remote environments instead of restricting
         // commands to the reported default shell.
+        let shell = if mode == ExecCommandMode::Bash {
+            let bash = if turn_environment.environment().is_remote() {
+                turn_environment
+                    .shell
+                    .clone()
+                    .filter(|shell| shell.shell_type == crate::shell::ShellType::Bash)
+            } else {
+                crate::shell::get_shell(crate::shell::ShellType::Bash)
+            };
+            Arc::new(bash.ok_or_else(|| {
+                FunctionCallError::RespondToModel(
+                    "Bash is unavailable in this execution environment.".into(),
+                )
+            })?)
+        } else {
+            shell
+        };
         if turn_environment.environment().is_remote()
             && let Some(requested_shell) = args.shell.take()
         {
@@ -295,6 +357,43 @@ impl<'a> ParsedExecCommand<'a> {
             sandbox_permissions,
             requested_additional_permissions.clone(),
         );
+        if mode == ExecCommandMode::Bash {
+            if !matches!(
+                turn_environment.permission_profile(),
+                codex_protocol::models::PermissionProfile::Managed { .. }
+            ) || sandbox_permissions.requires_escalated_permissions()
+                && turn_environment.has_denied_reads()
+            {
+                return Err(FunctionCallError::RespondToModel(
+                    "The environment's permission profile cannot run this FreeHand command.".into(),
+                ));
+            }
+            if sandbox_permissions.requires_escalated_permissions()
+                && let Some(reason) =
+                    prompt_is_rejected_by_policy(step.settings.approval_policy(), false)
+            {
+                return Err(FunctionCallError::RespondToModel(reason.into()));
+            }
+            return Ok(PreparedExecCommand {
+                turn_environment: turn_environment.clone(),
+                resolved: resolved_command,
+                mode,
+                transcript: None,
+                hook_command: args.cmd,
+                cwd,
+                permissions: EffectiveAdditionalPermissions {
+                    sandbox_permissions,
+                    additional_permissions: None,
+                    permissions_preapproved: false,
+                },
+                justification: args.justification,
+                prefix_rule: None,
+                tty: false,
+                yield_time_ms: args.yield_time_ms,
+                max_output_tokens: args.max_output_tokens,
+                completion_timeout,
+            });
+        }
         let additional_permissions_allowed = exec_permission_approvals_enabled
             || (session.features().enabled(Feature::RequestPermissionsTool)
                 && permissions.permissions_preapproved);
@@ -334,6 +433,8 @@ impl<'a> ParsedExecCommand<'a> {
         Ok(PreparedExecCommand {
             turn_environment: turn_environment.clone(),
             resolved: resolved_command,
+            mode,
+            transcript: None,
             hook_command: args.cmd,
             yield_time_ms: args.yield_time_ms,
             max_output_tokens: args.max_output_tokens,

@@ -900,6 +900,17 @@ impl TurnContext {
 
     /// Legacy: returns the frozen initial-turn model context window.
     /// Step-scoped consumers should use their captured `StepContext::settings`.
+    pub(crate) fn freehand_enabled(&self) -> bool {
+        self.config
+            .features
+            .enabled(codex_features::Feature::Freehand)
+            && !matches!(
+                self.session_source,
+                codex_protocol::protocol::SessionSource::Internal(_)
+                    | codex_protocol::protocol::SessionSource::SubAgent(_)
+            )
+    }
+
     pub(crate) fn model_context_window(&self) -> Option<i64> {
         self.model_info().usable_context_window()
     }
