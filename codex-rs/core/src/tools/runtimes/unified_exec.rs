@@ -19,6 +19,7 @@ use crate::shell::ShellType;
 use crate::shell_snapshot::ShellSnapshotSandbox;
 use crate::shell_snapshot::snapshot_read_permissions;
 use crate::tools::flat_tool_name;
+use crate::tools::handlers::ExecCommandMode;
 use crate::tools::handlers::unified_exec::preparation::PreparedExecCommand;
 use crate::tools::network_approval::NetworkApprovalSpec;
 use crate::tools::network_approval::remote_network_proxy_launch;
@@ -54,6 +55,7 @@ use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::WarningEvent;
 use codex_sandboxing::SandboxCommand;
+use codex_sandboxing::SandboxablePreference;
 use codex_sandboxing::policy_transforms::merge_permission_profiles;
 use codex_shell_command::powershell::prefix_powershell_script_with_utf8;
 use codex_utils_path_uri::PathUri;
@@ -102,6 +104,7 @@ pub struct UnifiedExecApprovalKey {
 pub struct UnifiedExecRuntime<'a> {
     pub(crate) command_approval: CommandApproval,
     manager: &'a UnifiedExecProcessManager,
+    mode: ExecCommandMode,
 }
 
 pub(crate) struct UnifiedExecAttempt {
@@ -130,8 +133,14 @@ impl<'a> UnifiedExecRuntime<'a> {
     pub fn new(manager: &'a UnifiedExecProcessManager) -> Self {
         Self {
             manager,
+            mode: ExecCommandMode::Standard,
             command_approval: CommandApproval::default(),
         }
+    }
+
+    pub(crate) fn with_mode(mut self, mode: ExecCommandMode) -> Self {
+        self.mode = mode;
+        self
     }
 }
 
@@ -159,6 +168,13 @@ impl Approvable<UnifiedExecRequest<'_>> for UnifiedExecRuntime<'_> {
 }
 
 impl<'a> ToolRuntime<UnifiedExecRequest<'_>, UnifiedExecAttempt> for UnifiedExecRuntime<'a> {
+    fn sandbox_preference(&self) -> SandboxablePreference {
+        match self.mode {
+            ExecCommandMode::Bash => SandboxablePreference::Require,
+            ExecCommandMode::Standard => SandboxablePreference::Auto,
+        }
+    }
+
     fn command_approval(&mut self) -> Option<&mut CommandApproval> {
         Some(&mut self.command_approval)
     }
@@ -223,6 +239,30 @@ impl<'a> ToolRuntime<UnifiedExecRequest<'_>, UnifiedExecAttempt> for UnifiedExec
     ) -> Result<UnifiedExecAttempt, ToolError> {
         let launch_started_at_ms = crate::turn_timing::now_unix_timestamp_ms();
         let prepared = req.prepared;
+        if self.mode == ExecCommandMode::Bash
+            && !prepared
+                .permissions
+                .sandbox_permissions
+                .requires_escalated_permissions()
+            && (!attempt.sandbox_requested
+                || !prepared.turn_environment.environment().is_remote()
+                    && attempt.manager.select_initial(
+                        attempt.permissions,
+                        SandboxablePreference::Require,
+                        attempt.windows_sandbox_type,
+                        attempt.enforce_managed_network,
+                    ) == codex_sandboxing::SandboxType::None)
+        {
+            return Err(ToolError::Rejected(
+                "Bash requires an available sandbox.".into(),
+            ));
+        }
+        if let Some(transcript) = &prepared.transcript {
+            transcript
+                .save(&prepared.turn_environment)
+                .await
+                .map_err(|err| ToolError::Rejected(err.to_string()))?;
+        }
         let base_command = &prepared.resolved.command;
         let requested_shell = &prepared.resolved.shell.shell;
         let windows_sandbox_proxy_settings_mode = ctx.session.windows_sandbox_proxy_settings_mode;
@@ -261,7 +301,8 @@ impl<'a> ToolRuntime<UnifiedExecRequest<'_>, UnifiedExecAttempt> for UnifiedExec
         };
         let snapshot_metrics =
             snapshot_metrics::SnapshotMetrics::start(req, &ctx.step_context.turn.config);
-        let shell_snapshot = if environment_is_remote
+        let shell_snapshot = if self.mode != ExecCommandMode::Standard
+            || environment_is_remote
             || credential_broker_available
                 && launch_sandbox_permissions.requires_escalated_permissions()
         {
@@ -530,26 +571,28 @@ impl<'a> ToolRuntime<UnifiedExecRequest<'_>, UnifiedExecAttempt> for UnifiedExec
             attempt.windows_sandbox_level,
             attempt.sandbox_cwd,
         );
-        let mut command = prepare_powershell_command_for_windows_sandbox(
-            &command,
-            Some(&requested_shell.shell_type),
-            attempt.sandbox_requested,
-            windows_sandbox,
-            environment_is_remote,
-        );
-        let command = if matches!(requested_shell.shell_type, ShellType::PowerShell) {
-            if attempt.sandbox_requested
-                && windows_sandbox == WindowsSandboxSelection::Mxc
-                && let [_, .., flag, script] = command.as_mut_slice()
-                && flag.eq_ignore_ascii_case("-Command")
-            {
-                // Temporary workaround for https://github.com/PowerShell/PowerShell/issues/27899.
-                // Remove the prefix once supported PowerShell versions initialize $PWD under a denied ancestor.
-                script.insert_str(0, include_str!("../../../assets/tools/mxc_pwsh_cwd.ps1"));
+        let command = {
+            let mut command = prepare_powershell_command_for_windows_sandbox(
+                &command,
+                Some(&requested_shell.shell_type),
+                attempt.sandbox_requested,
+                windows_sandbox,
+                environment_is_remote,
+            );
+            if matches!(requested_shell.shell_type, ShellType::PowerShell) {
+                if attempt.sandbox_requested
+                    && windows_sandbox == WindowsSandboxSelection::Mxc
+                    && let [_, .., flag, script] = command.as_mut_slice()
+                    && flag.eq_ignore_ascii_case("-Command")
+                {
+                    // Temporary workaround for https://github.com/PowerShell/PowerShell/issues/27899.
+                    // Remove the prefix once supported PowerShell versions initialize $PWD under a denied ancestor.
+                    script.insert_str(0, include_str!("../../../assets/tools/mxc_pwsh_cwd.ps1"));
+                }
+                prefix_powershell_script_with_utf8(&command)
+            } else {
+                command
             }
-            prefix_powershell_script_with_utf8(&command)
-        } else {
-            command
         };
         let sidecar_permissions = metrics_sidecar
             .as_ref()
@@ -727,6 +770,7 @@ mod tests {
     use crate::shell::Shell;
     use crate::shell::ShellInvocation;
     use crate::tools::handlers::EffectiveAdditionalPermissions;
+    use crate::tools::handlers::ExecCommandMode;
     use crate::tools::handlers::unified_exec::ResolvedCommand;
     use crate::tools::sandboxing::ToolRuntime;
     use codex_exec_server::Environment;
@@ -842,6 +886,8 @@ mod tests {
         let cwd = AbsolutePathBuf::try_from(std::env::current_dir().unwrap())
             .expect("current dir is absolute");
         PreparedExecCommand {
+            mode: ExecCommandMode::Standard,
+            transcript: None,
             resolved: ResolvedCommand {
                 command: vec!["zsh".to_string(), "-c".to_string(), "echo hi".to_string()],
                 shell: ShellInvocation {

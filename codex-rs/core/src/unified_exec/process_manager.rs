@@ -619,6 +619,7 @@ impl UnifiedExecProcessManager {
             })
         };
         let emitter = ToolEmitter::unified_exec(
+            context.step_context.turn.as_ref(),
             command,
             cwd.clone(),
             ExecCommandSource::UnifiedExecStartup,
@@ -716,6 +717,7 @@ impl UnifiedExecProcessManager {
                 start,
                 &request.reservation,
                 prepared.tty,
+                prepared.mode == crate::tools::handlers::ExecCommandMode::Bash,
                 deferred_network_approval.clone(),
                 network_denial_monitor,
                 publication.take(),
@@ -1344,6 +1346,7 @@ impl UnifiedExecProcessManager {
         started_at: Instant,
         reservation: &Arc<ProcessIdReservation>,
         tty: bool,
+        freehand_bash: bool,
         network_approval: Option<DeferredNetworkApproval>,
         network_denial_monitor: Option<tokio::task::JoinHandle<()>>,
         publication: Option<TaskTrackerToken>,
@@ -1355,6 +1358,7 @@ impl UnifiedExecProcessManager {
         let plugin_metrics_sidecar =
             metrics_sidecar.map(|sidecar| Arc::new(std::sync::Mutex::new(Some(sidecar))));
         let entry = ProcessEntry {
+            freehand_bash,
             process: Arc::clone(&process),
             plugin_metrics_sidecar: plugin_metrics_sidecar.clone(),
             call_id: context.call_id.clone(),
@@ -1605,9 +1609,13 @@ impl UnifiedExecProcessManager {
             policy: exec_env_policy_from_shell_policy(shell_environment_policy),
             local_policy_env,
         };
-        let shell_snapshot = shell_snapshot_request(prepared, context);
+        let shell_snapshot = if prepared.mode == crate::tools::handlers::ExecCommandMode::Standard {
+            shell_snapshot_request(prepared, context)
+        } else {
+            None
+        };
         let mut orchestrator = ToolOrchestrator::new();
-        let mut runtime = UnifiedExecRuntime::new(self);
+        let mut runtime = UnifiedExecRuntime::new(self).with_mode(prepared.mode);
         let exec_approval_requirement = prepared
             .approval_requirement(&context.session, &context.step_context)
             .await;
@@ -1626,7 +1634,7 @@ impl UnifiedExecProcessManager {
             step_context: Arc::clone(&context.step_context),
             cancellation_token: context.cancellation_token.clone(),
             call_id: context.call_id.clone(),
-            tool_name: ToolName::plain("exec_command"),
+            tool_name: ToolName::plain(prepared.mode.tool_name()),
         };
         let result = orchestrator
             .run(&mut runtime, &req, &tool_ctx)
@@ -1928,10 +1936,28 @@ impl UnifiedExecProcessManager {
         &self,
         process_id: i32,
     ) -> Result<TerminalSession, UnifiedExecError> {
+        self.resolve_terminal_with_filter(process_id, |_| true)
+            .await
+    }
+
+    pub(crate) async fn resolve_freehand_terminal(
+        &self,
+        process_id: i32,
+    ) -> Result<TerminalSession, UnifiedExecError> {
+        self.resolve_terminal_with_filter(process_id, |entry| entry.freehand_bash)
+            .await
+    }
+
+    async fn resolve_terminal_with_filter(
+        &self,
+        process_id: i32,
+        filter: impl FnOnce(&ProcessEntry) -> bool,
+    ) -> Result<TerminalSession, UnifiedExecError> {
         let store = self.process_store.lock().await;
         let entry = store
             .processes
             .get(&process_id)
+            .filter(|entry| filter(entry))
             .ok_or(UnifiedExecError::UnknownProcessId { process_id })?;
         Ok(TerminalSession {
             process_id,

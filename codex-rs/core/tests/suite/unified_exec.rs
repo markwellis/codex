@@ -4192,3 +4192,352 @@ fn assert_command(command: &[String], expected_args: &str, expected_cmd: &str) {
     assert_eq!(command[1], expected_args);
     assert_eq!(command[2], expected_cmd);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freehand_runs_bash_and_saves_model_context_edits() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_host_windows!(Ok(()));
+    skip_if_sandbox!(Ok(()));
+
+    let builder = test_codex().with_model("gpt-5.4").with_config(|config| {
+        let _ = config.features.enable(Feature::Freehand);
+        config.permissions.approval_policy =
+            codex_config::Constrained::allow_any(AskForApproval::OnRequest);
+        let rules = config.codex_home.join("rules");
+        fs::create_dir_all(&rules).expect("create rules directory");
+        fs::write(
+            rules.join("default.rules"),
+            r#"prefix_rule(pattern=["touch"], decision="allow")"#,
+        )
+        .expect("write allow rule");
+    });
+    let harness = TestCodexHarness::with_auto_env_builder(builder).await?;
+    harness
+        .write_file("input.txt", "original-output\n".repeat(5))
+        .await?;
+    let request_log = mount_sse_sequence(
+        harness.server(),
+        vec![
+            sse(vec![
+                ev_function_call("shell-1", "bash", r#"{"cmd":"cat input.txt"}"#),
+                ev_completed("resp-1"),
+            ]),
+            sse(vec![
+                ev_function_call(
+                    "edit-1",
+                    "bash",
+                    r#"{"context":{"summaries":{"shell-1":"read the output"}}}"#,
+                ),
+                ev_completed("resp-2"),
+            ]),
+            sse(vec![
+                ev_function_call(
+                    "write-1",
+                    "bash",
+                    r#"{"cmd":"touch freehand-write-denied"}"#,
+                ),
+                ev_completed("resp-4"),
+            ]),
+            sse(vec![
+                ev_assistant_message("msg-1", "done"),
+                ev_completed("resp-5"),
+            ]),
+        ],
+    )
+    .await;
+
+    let test = harness.test();
+    test.codex
+        .start_or_steer_turn(
+            TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "Exercise the shell and context tools.".into(),
+                text_elements: Vec::new(),
+            }])
+            .with_thread_settings(ThreadSettingsOverrides {
+                approval_policy: Some(AskForApproval::OnRequest),
+                sandbox_policy: Some(SandboxPolicy::ReadOnly {
+                    network_access: false,
+                }),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    let begin = wait_for_event_match(&test.codex, |msg| match msg {
+        EventMsg::ExecCommandBegin(event) if event.call_id == "shell-1" => Some(event.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(begin.parsed_cmd.is_empty());
+    let end = wait_for_event_match(&test.codex, |msg| match msg {
+        EventMsg::ExecCommandEnd(event) if event.call_id == "shell-1" => Some(event.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(end.parsed_cmd.is_empty());
+    wait_for_event(&test.codex, |msg| matches!(msg, EventMsg::TurnComplete(_))).await;
+
+    let requests: Vec<_> = request_log
+        .requests()
+        .iter()
+        .map(core_test_support::responses::ResponsesRequest::body_json)
+        .collect();
+    let tools: Vec<_> = requests[0]["tools"]
+        .as_array()
+        .context("tools should be an array")?
+        .iter()
+        .map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(tools, vec![Some("bash")]);
+    assert_eq!(requests[0]["parallel_tool_calls"], false);
+    assert!(requests[1].to_string().contains("original-output"));
+    assert!(requests[2].to_string().contains("read the output"));
+    let updated = requests[2]["input"]
+        .as_array()
+        .context("input should be an array")?
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "shell-1")
+        .and_then(extract_output_text)
+        .context("expected context edit to preserve the tool call pair")?;
+    assert!(!updated.contains("original-output"));
+    assert!(updated.contains("read the output"));
+    assert!(!harness.path_exists("freehand-write-denied").await?);
+
+    Ok(())
+}
+
+#[test_case::test_case(codex_config::types::ApprovalsReviewer::User; "user")]
+#[test_case::test_case(codex_config::types::ApprovalsReviewer::AutoReview; "auto_review")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freehand_bash_escalation_uses_configured_reviewer(
+    reviewer: codex_config::types::ApprovalsReviewer,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_host_windows!(Ok(()));
+
+    let builder = test_codex()
+        .with_model("gpt-5.4")
+        .with_config(move |config| {
+            let _ = config.features.enable(Feature::Freehand);
+            config.approvals_reviewer = reviewer;
+            config.permissions.approval_policy =
+                codex_config::Constrained::allow_any(AskForApproval::OnRequest);
+        });
+    let harness = TestCodexHarness::with_auto_env_builder(builder).await?;
+    let auto_review = reviewer == codex_config::types::ApprovalsReviewer::AutoReview;
+    let mut bodies = vec![sse(vec![
+        ev_function_call(
+            "escalate",
+            "bash",
+            r#"{"cmd":"touch freehand-write-approved","sandbox_permissions":"require_escalated","justification":"Create a marker for this test"}"#,
+        ),
+        ev_completed("run"),
+    ])];
+    if auto_review {
+        bodies.push(sse(vec![
+            ev_assistant_message("guardian", r#"{"outcome":"allow"}"#),
+            ev_completed("guardian"),
+        ]));
+    }
+    bodies.push(sse(vec![
+        ev_assistant_message("msg", "done"),
+        ev_completed("done"),
+    ]));
+    let requests = mount_sse_sequence(harness.server(), bodies).await;
+
+    let test = harness.test();
+    test.codex
+        .start_or_steer_turn(
+            TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "Run the command outside the sandbox.".into(),
+                text_elements: Vec::new(),
+            }])
+            .with_thread_settings(ThreadSettingsOverrides {
+                approval_policy: Some(AskForApproval::OnRequest),
+                approvals_reviewer: Some(reviewer),
+                sandbox_policy: Some(SandboxPolicy::ReadOnly {
+                    network_access: false,
+                }),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    let mut prompted = false;
+    loop {
+        match wait_for_event(&test.codex, |_| true).await {
+            EventMsg::ExecApprovalRequest(approval) => {
+                assert!(!auto_review && !prompted);
+                assert_eq!(approval.kind, ExecApprovalKind::Command);
+                assert!(
+                    approval
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.starts_with("Runs outside the sandbox"))
+                );
+                assert!(!harness.path_exists("freehand-write-approved").await?);
+                prompted = true;
+                test.codex
+                    .submit(Op::ExecApproval {
+                        id: approval.effective_approval_id(),
+                        turn_id: Some(approval.turn_id),
+                        decision: ReviewDecision::Approved,
+                    })
+                    .await?;
+            }
+            EventMsg::TurnComplete(_) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(prompted, !auto_review);
+    assert_eq!(
+        requests
+            .requests()
+            .iter()
+            .filter(|request| {
+                request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian"
+            })
+            .count(),
+        usize::from(auto_review)
+    );
+    assert!(harness.path_exists("freehand-write-approved").await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freehand_transcript_edits_and_images_reach_the_next_request() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_host_windows!(Ok(()));
+    skip_if_sandbox!(Ok(()));
+
+    let builder = test_codex().with_model("gpt-5.4").with_config(|config| {
+        let _ = config.features.enable(Feature::Freehand);
+        let rules = config.codex_home.join("rules");
+        fs::create_dir_all(&rules).expect("create rules directory");
+        fs::write(
+            rules.join("default.rules"),
+            r#"prefix_rule(pattern=["echo", "forbidden-transcript"], decision="forbidden")"#,
+        )
+        .expect("write deny rule");
+    });
+    let harness = TestCodexHarness::with_auto_env_builder(builder).await?;
+    let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC";
+    let replacement = json!([
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Condensed the earlier investigation."}]
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_image", "image_url": image}]
+        }
+    ]);
+    let edit = json!({
+        "cmd": format!("test -s transcript.json && printf '%s' '{replacement}' > transcript.json"),
+        "transcript": "transcript.json"
+    });
+    let requests = mount_sse_sequence(
+        harness.server(),
+        vec![
+            sse(vec![
+                ev_function_call("old-result", "bash", r#"{"cmd":"printf obsolete-output"}"#),
+                ev_completed("old-work"),
+            ]),
+            sse(vec![
+                ev_function_call("edit", "bash", &edit.to_string()),
+                ev_completed("rewrite"),
+            ]),
+            sse(vec![
+                ev_function_call(
+                    "invalid",
+                    "bash",
+                    r#"{"cmd":"printf invalid > transcript.json","transcript":"transcript.json"}"#,
+                ),
+                ev_completed("reject-invalid"),
+            ]),
+            sse(vec![
+                ev_function_call(
+                    "blocked-export",
+                    "bash",
+                    r#"{"cmd":"echo forbidden-transcript","transcript":"blocked.json"}"#,
+                ),
+                ev_completed("blocked"),
+            ]),
+            sse(vec![
+                ev_function_call(
+                    "format-only",
+                    "bash",
+                    r#"{"cmd":"printf '\n' >> transcript.json","transcript":"transcript.json"}"#,
+                ),
+                ev_completed("format-only"),
+            ]),
+            sse(vec![
+                ev_assistant_message("msg", "done"),
+                ev_completed("done"),
+            ]),
+        ],
+    )
+    .await;
+
+    harness
+        .submit_with_permission_profile(
+            "Review the current changes.",
+            PermissionProfile::workspace_write(),
+        )
+        .await?;
+
+    let requests = requests.requests();
+    let edited = requests[2].body_json();
+    let items = edited["input"]
+        .as_array()
+        .context("missing request input")?;
+    assert!(!items.iter().any(|item| item["call_id"] == "old-result"));
+    assert!(items.iter().any(|item| item["role"] == "assistant"
+        && item["content"][0]["text"] == "Condensed the earlier investigation."));
+    assert!(
+        items
+            .iter()
+            .filter_map(|item| item["content"].as_array())
+            .flatten()
+            .any(|part| part["type"] == "input_image")
+    );
+
+    assert!(
+        items
+            .iter()
+            .any(|item| item["content"][0]["text"] == "Review the current changes.")
+    );
+    let rejected = requests[3].body_json();
+    assert!(
+        rejected
+            .to_string()
+            .contains("Condensed the earlier investigation.")
+    );
+    assert!(
+        rejected
+            .to_string()
+            .contains("FreeHand transcript: expected")
+    );
+    assert!(!harness.path_exists("blocked.json").await?);
+    let blocked = requests[4].body_json();
+    let output = blocked["input"]
+        .as_array()
+        .context("missing request input")?
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "blocked-export")
+        .and_then(extract_output_text)
+        .context("missing blocked export result")?;
+    assert!(output.contains("policy forbids"), "{output}");
+    let reformatted = requests[5].body_json();
+    let output = reformatted["input"]
+        .as_array()
+        .context("missing request input")?
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "format-only")
+        .and_then(extract_output_text)
+        .context("missing format-only result")?;
+    assert!(!output.contains("Applied the edited working transcript"));
+    assert!(!output.contains("FreeHand transcript:"));
+
+    Ok(())
+}

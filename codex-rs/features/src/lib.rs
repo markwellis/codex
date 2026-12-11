@@ -125,6 +125,8 @@ pub enum Feature {
     // Stable.
     /// Enable the default shell tool.
     ShellTool,
+    /// Use the FreeHand-inspired shell harness.
+    Freehand,
     /// Enable the built-in local image viewer.
     ViewImage,
     /// Allow registration of the built-in sleep tool.
@@ -1341,6 +1343,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         audience: Audience::General,
         key: "undo",
         stage: Stage::Removed,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::Freehand,
+        key: "freehand",
+        stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
     FeatureSpec {

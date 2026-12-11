@@ -2,7 +2,6 @@
 //! replacement through the normal compaction checkpoint and replay path.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use codex_analytics::CompactionTrigger;
@@ -13,13 +12,12 @@ use codex_protocol::error::AudioInputErrorKind;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::items::ContextCompactionItem;
-use codex_protocol::items::TurnItem;
 use codex_protocol::models::AudioReference;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::InputModality;
 
+pub(crate) use crate::compact::install_local_checkpoint as install_checkpoint;
 use crate::compact_remote_v2::media_range;
 use crate::context_manager::ContextManager;
 use crate::context_manager::rejected_audio::retain_referenced_audio_transcripts;
@@ -28,7 +26,6 @@ use crate::hook_runtime::PostCompactHookOutcome;
 use crate::hook_runtime::PreCompactHookOutcome;
 use crate::hook_runtime::run_post_compact_hooks;
 use crate::hook_runtime::run_pre_compact_hooks;
-use crate::session::CompactedHistoryInstallation;
 use crate::session::FileAudioDurations;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -282,36 +279,4 @@ impl AudioTrim {
         }
         Ok(true)
     }
-}
-
-/// Each installed eviction is final. A later per-recording rejection only
-/// removes the invalid recording from the already compacted history.
-pub(crate) async fn install_checkpoint(
-    sess: &Session,
-    step: &StepContext,
-    snapshot: &ContextManager,
-    items: Vec<ResponseItemEnvelope>,
-) -> bool {
-    let turn = &step.turn;
-    let item = TurnItem::ContextCompaction(ContextCompactionItem::new());
-    let installation = CompactedHistoryInstallation::AudioBudget {
-        snapshot,
-        turn_context: turn,
-        started_item: &item,
-    };
-    if !sess
-        .replace_compacted_history(
-            items,
-            step.to_turn_context_item(),
-            snapshot.world_state_baseline().cloned().unwrap_or_default(),
-            BTreeSet::new(),
-            installation,
-        )
-        .await
-    {
-        return false;
-    }
-    sess.recompute_token_usage(turn).await;
-    sess.emit_turn_item_completed(turn, item).await;
-    true
 }

@@ -291,7 +291,7 @@ impl ToolOrchestrator {
         } else {
             turn_ctx.network_for(permission_profile).is_some()
         };
-        let sandbox_preference = SandboxablePreference::Auto;
+        let sandbox_preference = tool.sandbox_preference();
         let policy_requires_sandbox = sandbox_manager.should_sandbox(
             initial_permissions,
             sandbox_preference,
@@ -388,7 +388,9 @@ impl ToolOrchestrator {
                 } else {
                     None
                 };
-                if network_policy_decision.is_some() && network_approval_context.is_none() {
+                if sandbox_preference == SandboxablePreference::Require
+                    || (network_policy_decision.is_some() && network_approval_context.is_none())
+                {
                     otel.sandbox_outcome(
                         &otel_tn,
                         otel_ci,

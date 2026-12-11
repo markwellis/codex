@@ -487,10 +487,22 @@ impl ChatWidget {
             .status_line
             .clone()
             .unwrap_or_else(|| {
-                DEFAULT_STATUS_LINE_ITEMS
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect()
+                let items: &[&str] = if self
+                    .config
+                    .features
+                    .enabled(codex_features::Feature::Freehand)
+                {
+                    &[
+                        "model-with-reasoning",
+                        "current-dir",
+                        "context-remaining",
+                        "used-tokens",
+                        "estimated-thread-cost",
+                    ]
+                } else {
+                    &DEFAULT_STATUS_LINE_ITEMS
+                };
+                items.iter().map(ToString::to_string).collect()
             })
     }
 

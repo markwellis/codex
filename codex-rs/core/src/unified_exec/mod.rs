@@ -216,6 +216,7 @@ impl Default for UnifiedExecProcessManager {
 }
 
 struct ProcessEntry {
+    freehand_bash: bool,
     process: Arc<UnifiedExecProcess>,
     plugin_metrics_sidecar: Option<SharedPluginMetricsSidecar>,
     call_id: String,

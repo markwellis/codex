@@ -641,6 +641,7 @@ async fn remote_terminal(
         Instant::now(),
         &reservation,
         tty,
+        /*freehand_bash*/ false,
         /*network_approval*/ None,
         /*network_denial_monitor*/ None,
         /*publication*/ None,
@@ -934,6 +935,7 @@ async fn pruning_does_not_evict_live_process_while_exited_process_is_finalizing(
         store.processes.insert(
             process_id,
             ProcessEntry {
+                freehand_bash: false,
                 process: if is_exited {
                     Arc::clone(&exited_process)
                 } else {

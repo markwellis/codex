@@ -383,6 +383,10 @@ pub(crate) enum ToolError {
 }
 
 pub(crate) trait ToolRuntime<Req, Out>: Approvable<Req> {
+    fn sandbox_preference(&self) -> SandboxablePreference {
+        SandboxablePreference::Auto
+    }
+
     fn command_approval(&mut self) -> Option<&mut CommandApproval> {
         None
     }
