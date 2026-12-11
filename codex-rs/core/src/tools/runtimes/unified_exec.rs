@@ -20,6 +20,7 @@ use crate::shell_snapshot::ShellSnapshotSandbox;
 use crate::shell_snapshot::snapshot_read_permissions;
 use crate::tools::flat_tool_name;
 use crate::tools::handlers::ExecCommandMode;
+use crate::tools::handlers::unified_exec::preparation::ExecCommandLifetime;
 use crate::tools::handlers::unified_exec::preparation::PreparedExecCommand;
 use crate::tools::network_approval::NetworkApprovalSpec;
 use crate::tools::network_approval::remote_network_proxy_launch;
@@ -681,7 +682,9 @@ impl<'a> ToolRuntime<UnifiedExecRequest<'_>, UnifiedExecAttempt> for UnifiedExec
                 .await
         }
         .map_err(ToolError::Codex)?;
-        if prepared.completion_timeout.is_none() && ctx.cancellation_token.is_cancelled() {
+        if prepared.lifetime == ExecCommandLifetime::Interactive
+            && ctx.cancellation_token.is_cancelled()
+        {
             return Err(ToolError::Codex(CodexErr::TurnAborted));
         }
         let launch = self.manager.open_session_with_exec_env(
@@ -911,6 +914,7 @@ mod tests {
             tty: false,
             yield_time_ms: 10_000,
             max_output_tokens: None,
+            lifetime: ExecCommandLifetime::Interactive,
             completion_timeout: None,
         }
     }

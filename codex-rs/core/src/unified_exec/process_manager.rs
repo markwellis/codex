@@ -36,6 +36,7 @@ use crate::tools::ApprovalContext;
 use crate::tools::context::ExecCommandToolOutput;
 use crate::tools::events::ToolEmitter;
 use crate::tools::events::ToolEventCtx;
+use crate::tools::handlers::unified_exec::preparation::ExecCommandLifetime;
 use crate::tools::handlers::unified_exec::preparation::PreparedExecCommand;
 use crate::tools::network_approval::DeferredNetworkApproval;
 use crate::tools::network_approval::finish_deferred_network_approval;
@@ -749,15 +750,20 @@ impl UnifiedExecProcessManager {
         // (via start_streaming_output above) and collect a snapshot here for
         // the tool response body.
         let wait = completion.as_ref().map_or_else(
-            || Duration::from_millis(yield_time_ms),
+            || Some(Duration::from_millis(yield_time_ms)),
             |completion| completion.timeout,
         );
-        let deadline = start
-            .checked_add(wait)
-            .ok_or_else(|| UnifiedExecError::process_failed("timeout_ms is too large".into()))?;
+        let deadline = wait
+            .map(|wait| {
+                start.checked_add(wait).ok_or_else(|| {
+                    UnifiedExecError::process_failed("timeout_ms is too large".into())
+                })
+            })
+            .transpose()?;
         let elicitations = &context.session.services.elicitations;
         let delivery = (!attribution_interrupted).then(|| elicitations.tool_results.subscribe());
-        let collected_output = if let Some(completion) = completion.as_mut() {
+        let timed = completion.as_mut().zip(deadline);
+        let collected_output = if let Some((completion, deadline)) = timed {
             let output = Self::collect_one_shot_output(
                 &process,
                 delivery,
@@ -767,10 +773,12 @@ impl UnifiedExecProcessManager {
             .await;
             completion.timed_out = process.timed_out();
             output
+        } else if completion.is_some() {
+            Self::collect_output(process.output_handles(), delivery, None).await
         } else if let Some(output) = tokio::select! {
             biased;
             _ = context.cancellation_token.cancelled() => None,
-            output = Self::collect_output_until_deadline(
+            output = Self::collect_output(
                 process.output_handles(),
                 delivery,
                 deadline,
@@ -1156,8 +1164,7 @@ impl UnifiedExecProcessManager {
         };
         let start = Instant::now();
         let deadline = start + Duration::from_millis(yield_time_ms);
-        let collected_output =
-            Self::collect_output_until_deadline(&output, pause_state, deadline).await;
+        let collected_output = Self::collect_output(&output, pause_state, Some(deadline)).await;
         let wall_time = Instant::now().saturating_duration_since(start);
 
         let original_token_count = usize::try_from(approx_tokens_from_byte_count(
@@ -1444,9 +1451,7 @@ impl UnifiedExecProcessManager {
             windows_sandbox_proxy_settings_mode,
             ExecStartOptions {
                 network_policy_decider,
-                cancel_before_start: prepared
-                    .completion_timeout
-                    .is_none()
+                cancel_before_start: (prepared.lifetime == ExecCommandLifetime::Interactive)
                     .then(|| tool_ctx.cancellation_token.clone()),
             },
             prepared.tty,
@@ -1643,7 +1648,7 @@ impl UnifiedExecProcessManager {
             .map_err(|err| match err {
                 ToolError::Codex(err) => match err.details() {
                     CodexErrorDetails::TurnAborted
-                        if prepared.completion_timeout.is_none()
+                        if prepared.lifetime == ExecCommandLifetime::Interactive
                             && context.cancellation_token.is_cancelled() =>
                     {
                         UnifiedExecError::Cancelled
@@ -1685,10 +1690,10 @@ impl UnifiedExecProcessManager {
             output_closed = tracing::field::Empty,
         )
     )]
-    pub(super) async fn collect_output_until_deadline<const MAX_BYTES: usize>(
+    pub(super) async fn collect_output<const MAX_BYTES: usize>(
         output: &OutputHandles<MAX_BYTES>,
         mut pause_state: Option<watch::Receiver<bool>>,
-        mut deadline: Instant,
+        mut deadline: Option<Instant>,
     ) -> HeadTailBuffer<MAX_BYTES> {
         enum StopReason {
             OutputClosed,
@@ -1708,7 +1713,9 @@ impl UnifiedExecProcessManager {
         let stop_reason = loop {
             if let Some(receiver) = pause_state.as_mut() {
                 let paused_for = Self::wait_while_paused(receiver).await;
-                deadline += paused_for;
+                if let Some(deadline) = deadline.as_mut() {
+                    *deadline += paused_for;
+                }
                 if let Some(post_exit) = post_exit_deadline.as_mut() {
                     *post_exit += paused_for;
                 }
@@ -1723,15 +1730,16 @@ impl UnifiedExecProcessManager {
                 if exit_signal_received && closed {
                     break StopReason::OutputClosed;
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining == Duration::ZERO {
+                let now = Instant::now();
+                if deadline.is_some_and(|deadline| now >= deadline) {
                     break StopReason::Deadline;
                 }
 
                 if exit_signal_received {
-                    let now = Instant::now();
-                    let close_wait_deadline = *post_exit_deadline
-                        .get_or_insert_with(|| now + remaining.min(POST_EXIT_CLOSE_WAIT_CAP));
+                    let close_wait_deadline = *post_exit_deadline.get_or_insert_with(|| {
+                        let cap = now + POST_EXIT_CLOSE_WAIT_CAP;
+                        deadline.map_or(cap, |deadline| cap.min(deadline))
+                    });
                     let close_wait_remaining = close_wait_deadline.saturating_duration_since(now);
                     if close_wait_remaining == Duration::ZERO {
                         break StopReason::PostExitDeadline;
@@ -1748,7 +1756,11 @@ impl UnifiedExecProcessManager {
                 tokio::select! {
                     _ = notified => {}
                     _ = cancellation_token.cancelled() => {}
-                    _ = tokio::time::sleep(remaining) => break StopReason::Deadline,
+                    _ = async {
+                        if let Some(deadline) = deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if deadline.is_some() => break StopReason::Deadline,
                     _ = Self::wait_for_pause_change(pause_state.as_ref()) => {}
                 }
                 continue;
@@ -1756,7 +1768,7 @@ impl UnifiedExecProcessManager {
 
             collected.push_buffer(drained_output);
 
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 break StopReason::Deadline;
             }
         };
@@ -1812,8 +1824,7 @@ impl UnifiedExecProcessManager {
                 process.fail_and_terminate(err.to_string());
             }
         }
-        Self::collect_output_until_deadline(process.output_handles(), delivery, drain_deadline)
-            .await
+        Self::collect_output(process.output_handles(), delivery, Some(drain_deadline)).await
     }
 
     async fn wait_while_paused(receiver: &mut watch::Receiver<bool>) -> Duration {

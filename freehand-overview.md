@@ -35,15 +35,14 @@ prompt for the mode and honours explicitly configured model instructions. See
 ## Execution and approvals
 
 The model receives a compact JSON schema for `bash` alongside the runtime
-prompt. The tool definition is about 1.2 KB (down from 2.1 KB); all 11 arguments
-and their behaviour are unchanged. The schema describes defaults and constraints
-without repeating the workflow guidance in the prompt.
+prompt. The tool definition is about 1.2 KB. The schema describes defaults and
+constraints without repeating the workflow guidance in the prompt.
 
 `bash` runs under the selected Codex-managed sandbox by default, even if an
 execution-policy rule allows the command. Foreground calls support a working
-directory, output limit and deadline in milliseconds (two minutes by default).
-Poll a background call using its session ID. The terminal shows the command
-without grouping it under Read, Search or List labels.
+directory, output limit and an optional deadline in milliseconds. There is no
+default deadline. Poll a background call using its session ID. The terminal
+shows the command without grouping it under Read, Search or List labels.
 
 When a foreground command needs to run outside the sandbox, pass
 `sandbox_permissions: "require_escalated"` and a `justification`. Codex applies

@@ -20,7 +20,7 @@ use super::trace_id;
 use crate::tools::context::ExecCommandToolOutput;
 
 pub(super) struct Completion<'a> {
-    pub timeout: Duration,
+    pub timeout: Option<Duration>,
     pub timed_out: bool,
     process: &'a OnceLock<Arc<UnifiedExecProcess>>,
 }
@@ -49,7 +49,6 @@ impl UnifiedExecProcessManager {
     pub(crate) async fn exec_command_to_completion(
         request: ExecCommandRequest,
         context: &UnifiedExecContext,
-        timeout: Duration,
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
         let context = UnifiedExecContext::new(
             Arc::clone(&context.session),
@@ -60,7 +59,8 @@ impl UnifiedExecProcessManager {
         let _cancel_on_drop = context.cancellation_token.clone().drop_guard();
         let task = async move {
             let manager = &context.session.services.unified_exec_manager;
-            if Instant::now().checked_add(timeout).is_none() {
+            let timeout = request.prepared.completion_timeout;
+            if timeout.is_some_and(|timeout| Instant::now().checked_add(timeout).is_none()) {
                 return (
                     Err(UnifiedExecError::process_failed(
                         "timeout_ms is too large".into(),

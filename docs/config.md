@@ -26,8 +26,8 @@ freehand = true
 
 The mode uses a short runtime prompt and one model tool. `bash` runs scripts
 with the selected Codex sandbox. Foreground commands accept a working directory,
-a deadline in milliseconds and an output limit. The default deadline is two
-minutes. Start a background command with `background: true` and poll it with its
+an optional deadline in milliseconds and an output limit. There is no default
+deadline. Start a background command with `background: true` and poll it with its
 `session_id` in the same `bash` tool.
 
 For a foreground command that needs to run outside the sandbox, set

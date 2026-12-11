@@ -17,7 +17,7 @@ async fn dropping_a_published_one_shot_uses_normal_termination() {
     let process = Arc::new(process);
     let slot = OnceLock::new();
     let completion = Completion {
-        timeout: Duration::from_secs(1),
+        timeout: None,
         timed_out: false,
         process: &slot,
     };
