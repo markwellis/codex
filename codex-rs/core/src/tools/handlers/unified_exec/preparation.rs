@@ -41,7 +41,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExecCommandLifetime {
     Interactive,
     OneShot,
@@ -62,6 +62,7 @@ pub(crate) struct PreparedExecCommand {
     pub(crate) tty: bool,
     pub(crate) yield_time_ms: u64,
     pub(crate) max_output_tokens: Option<usize>,
+    pub(crate) lifetime: ExecCommandLifetime,
     pub(crate) completion_timeout: Option<Duration>,
 }
 
@@ -338,9 +339,10 @@ impl<'a> ParsedExecCommand<'a> {
             ExecCommandLifetime::Interactive => None,
             ExecCommandLifetime::OneShot => {
                 args.tty = false;
-                Some(Duration::from_millis(
-                    args.timeout_ms.unwrap_or(DEFAULT_EXEC_COMMAND_TIMEOUT_MS),
-                ))
+                args.timeout_ms
+                    .or((mode == ExecCommandMode::Standard)
+                        .then_some(DEFAULT_EXEC_COMMAND_TIMEOUT_MS))
+                    .map(Duration::from_millis)
             }
         };
 
@@ -391,6 +393,7 @@ impl<'a> ParsedExecCommand<'a> {
                 tty: false,
                 yield_time_ms: args.yield_time_ms,
                 max_output_tokens: args.max_output_tokens,
+                lifetime,
                 completion_timeout,
             });
         }
@@ -438,6 +441,7 @@ impl<'a> ParsedExecCommand<'a> {
             hook_command: args.cmd,
             yield_time_ms: args.yield_time_ms,
             max_output_tokens: args.max_output_tokens,
+            lifetime,
             completion_timeout,
             cwd,
             tty: args.tty,

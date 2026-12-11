@@ -375,7 +375,8 @@ impl ExecCommandHandler {
         )
         .await;
         // Preparation can be cancelled. Reserve a process only once it is done.
-        if prepared.completion_timeout.is_none() && context.cancellation_token.is_cancelled() {
+        if lifetime == ExecCommandLifetime::Interactive && context.cancellation_token.is_cancelled()
+        {
             return Ok(aborted());
         }
         let process_id = manager.allocate_process_id().await;
@@ -391,12 +392,11 @@ impl ExecCommandHandler {
             prepared,
             process_id,
         };
-        let result = match request.prepared.completion_timeout {
-            Some(timeout) => {
-                UnifiedExecProcessManager::exec_command_to_completion(request, &context, timeout)
-                    .await
+        let result = match lifetime {
+            ExecCommandLifetime::OneShot => {
+                UnifiedExecProcessManager::exec_command_to_completion(request, &context).await
             }
-            None => manager.exec_command(request, &context).await,
+            ExecCommandLifetime::Interactive => manager.exec_command(request, &context).await,
         };
         match result {
             Ok(mut response) => {

@@ -88,10 +88,10 @@ async fn completed_output_preserves_bytes_before_subscription(
     stdout_tx.send(b"early\n".to_vec())?;
     collected.await;
 
-    let model_output = UnifiedExecProcessManager::collect_output_until_deadline(
+    let model_output = UnifiedExecProcessManager::collect_output(
         process.output_handles(),
         /*pause_state*/ None,
-        Instant::now(),
+        Some(Instant::now()),
     )
     .await;
     assert_eq!(model_output.to_bytes(), b"early\n");

@@ -389,10 +389,10 @@ async fn output_collection_stays_bounded_across_repeated_drains() {
         collection_finished: CancellationToken::new(),
         drain_policy: OutputDrainPolicy::BoundedAfterExit,
     };
-    let collect = UnifiedExecProcessManager::collect_output_until_deadline(
+    let collect = UnifiedExecProcessManager::collect_output(
         &output,
         /*pause_state*/ None,
-        Instant::now() + Duration::from_secs(5),
+        Some(Instant::now() + Duration::from_secs(5)),
     );
     tokio::pin!(collect);
 
@@ -424,6 +424,34 @@ async fn output_collection_stays_bounded_across_repeated_drains() {
     assert_eq!(output.output_buffer.lock().await.transcript, expected);
 }
 
+#[tokio::test(start_paused = true)]
+async fn output_collection_without_a_deadline_waits_for_exit() {
+    let output = OutputHandles {
+        output_buffer: Arc::new(tokio::sync::Mutex::new(OutputBuffers::<10>::default())),
+        output_notify: Arc::new(Notify::new()),
+        output_closed: CancellationToken::new(),
+        cancellation_token: CancellationToken::new(),
+        collection_finished: CancellationToken::new(),
+        drain_policy: OutputDrainPolicy::BoundedAfterExit,
+    };
+    let collect = UnifiedExecProcessManager::collect_output(
+        &output, /*pause_state*/ None, /*deadline*/ None,
+    );
+    tokio::pin!(collect);
+    assert!(futures::poll!(collect.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(180)).await;
+    assert!(futures::poll!(collect.as_mut()).is_pending());
+
+    output
+        .output_buffer
+        .lock()
+        .await
+        .push_chunk(ExecOutputStream::Stdout, b"done");
+    output.cancellation_token.cancel();
+    output.output_closed.cancel();
+    assert_eq!(collect.await.to_bytes(), b"done");
+}
+
 #[tokio::test]
 async fn output_collection_preserves_omissions_from_drained_buffer() {
     let mut buffered_output = OutputBuffers::<10>::default();
@@ -445,10 +473,10 @@ async fn output_collection_preserves_omissions_from_drained_buffer() {
 
     output.output_closed.cancel();
     output.cancellation_token.cancel();
-    let collected = UnifiedExecProcessManager::collect_output_until_deadline(
+    let collected = UnifiedExecProcessManager::collect_output(
         &output,
         /*pause_state*/ None,
-        Instant::now() + Duration::from_secs(1),
+        Some(Instant::now() + Duration::from_secs(1)),
     )
     .await;
 

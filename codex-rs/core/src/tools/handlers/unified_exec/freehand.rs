@@ -194,7 +194,7 @@ impl ExecCommandMode {
             ),
             (
                 "timeout_ms".to_string(),
-                JsonSchema::number(Some("Foreground deadline; default 120000 ms.".into())),
+                JsonSchema::number(Some("Optional foreground deadline in milliseconds.".into())),
             ),
             ("max_output_tokens".to_string(), JsonSchema::number(None)),
         ]);
@@ -325,7 +325,7 @@ impl ExecCommandMode {
                         "justification": args.justification,
                         "workdir": args.workdir,
                         "environment_id": args.environment_id,
-                        "timeout_ms": args.timeout_ms.unwrap_or(120_000),
+                        "timeout_ms": args.timeout_ms,
                         "max_output_tokens": args.max_output_tokens,
                         "login": false,
                         "yield_time_ms": 1000,
@@ -342,6 +342,22 @@ impl ExecCommandMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freehand_bash_passes_through_only_explicit_timeouts() {
+        for (command, expected) in [
+            (r#"{"cmd":"true"}"#, None),
+            (r#"{"cmd":"true","timeout_ms":500}"#, Some(500)),
+        ] {
+            let Ok(FreehandCommand::Run { arguments, .. }) = ExecCommandMode::Bash.parse(command)
+            else {
+                panic!("expected a command");
+            };
+            let args: super::super::ExecCommandArgs =
+                serde_json::from_str(&arguments).expect("command arguments");
+            assert_eq!(args.timeout_ms, expected);
+        }
+    }
 
     #[test]
     fn freehand_bash_keeps_background_polls_separate_from_commands() {
