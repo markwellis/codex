@@ -1521,7 +1521,7 @@ async fn freehand_keeps_websocket_continuation_with_cache_usage_in_bash_results(
         let _ = config.features.enable(Feature::Freehand);
         let _ = config.features.enable(Feature::ResponsesWebsocketsV2);
     });
-    let test = builder.build_with_websocket_server(&server).await?;
+    let test = builder.build_with_prewarmed_websocket(&server).await?;
     test.submit_turn_with_permission_profile(
         "Run both shell commands",
         codex_protocol::models::PermissionProfile::read_only(),
