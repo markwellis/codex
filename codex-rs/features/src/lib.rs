@@ -1347,6 +1347,7 @@ pub const FEATURES: &[FeatureSpec] = &[
     },
     FeatureSpec {
         id: Feature::Freehand,
+        audience: Audience::General,
         key: "freehand",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
