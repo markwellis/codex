@@ -3471,7 +3471,51 @@ async fn recompute_token_usage_updates_model_context_window() {
     assert_eq!(actual.model_context_window, Some(128_000));
 }
 
-#[test_case(crate::session::TokenUsageContext::Sampling { includes_reasoning: false, input_item_count: 0 }; "sampling")]
+#[tokio::test]
+async fn record_token_usage_info_preserves_local_checkpoint_after_late_response() {
+    let (session, turn, _rx) = make_session_and_context_with_rx().await;
+    let step = session
+        .capture_step_context(Arc::clone(&turn), &CancellationToken::new())
+        .await
+        .expect("capture step");
+    session
+        .replace_history(vec![user_message("old"), user_message("keep")], None)
+        .await;
+    let snapshot = session.clone_history().await;
+    let metadata = session
+        .responses_metadata(&step, CodexResponsesRequestKind::Turn)
+        .await;
+    let context = TokenUsageContext::Sampling {
+        includes_reasoning: false,
+        window_number: metadata.window_number,
+        input_item_count: snapshot.raw_items().len(),
+    };
+    let retained = snapshot.annotated_items()[1..].to_vec();
+    assert!(crate::compact::install_local_checkpoint(&session, &step, &snapshot, retained).await);
+    let mut expected = session
+        .token_usage_info()
+        .await
+        .expect("checkpoint estimate");
+    let usage = TokenUsage {
+        input_tokens: 253_000,
+        total_tokens: 253_000,
+        ..Default::default()
+    };
+    expected.total_token_usage.add_assign(&usage);
+
+    session
+        .record_token_usage_info(&turn, &step.settings, usage.into(), context)
+        .await
+        .expect("record late usage");
+
+    assert_eq!(
+        session.get_total_token_usage().await,
+        expected.last_token_usage.total_tokens
+    );
+    assert_eq!(session.token_usage_info().await, Some(expected));
+}
+
+#[test_case(crate::session::TokenUsageContext::Sampling { includes_reasoning: false, window_number: None, input_item_count: 0 }; "sampling")]
 #[test_case(crate::session::TokenUsageContext::SpendingOnly; "spending_only")]
 #[tokio::test]
 async fn record_token_usage_info_notifies_extension_contributors(
@@ -3560,6 +3604,7 @@ async fn record_token_usage_info_notifies_extension_contributors(
             first_usage.clone().into(),
             crate::session::TokenUsageContext::Sampling {
                 includes_reasoning: true,
+                window_number: None,
                 input_item_count: 0,
             },
         )

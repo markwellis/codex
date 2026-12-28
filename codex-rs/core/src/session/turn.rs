@@ -3989,6 +3989,7 @@ async fn try_run_sampling_request(
                         } else {
                             super::TokenUsageContext::Sampling {
                                 includes_reasoning,
+                                window_number: responses_metadata.window_number,
                                 input_item_count,
                             }
                         },

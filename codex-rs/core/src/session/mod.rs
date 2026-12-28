@@ -466,6 +466,7 @@ use codex_utils_stream_parser::ProposedPlanSegment;
 pub(crate) enum TokenUsageContext {
     Sampling {
         includes_reasoning: bool,
+        window_number: Option<u64>,
         /// Input history length before the response, including requests with no output items.
         input_item_count: usize,
     },
@@ -6507,6 +6508,7 @@ impl Session {
                 usage,
                 TokenUsageContext::Sampling {
                     includes_reasoning,
+                    window_number: None,
                     input_item_count: 0,
                 },
             )
@@ -6618,8 +6620,9 @@ impl Session {
                 match context {
                     TokenUsageContext::Sampling {
                         includes_reasoning,
+                        window_number,
                         input_item_count,
-                    } => {
+                    } if window_number.is_none_or(|n| n == state.auto_compact_window_number()) => {
                         state.update_token_info_from_usage(
                             token_usage,
                             turn_context.model_context_window(),
@@ -6634,7 +6637,8 @@ impl Session {
                         }
                         state.token_info()
                     }
-                    TokenUsageContext::SpendingOnly => {
+                    // A FreeHand edit can replace the window before its response finishes.
+                    TokenUsageContext::SpendingOnly | TokenUsageContext::Sampling { .. } => {
                         let mut info = state.token_info().unwrap_or(TokenUsageInfo {
                             total_token_usage: TokenUsage::default(),
                             last_usage_includes_reasoning: None,
